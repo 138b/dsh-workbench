@@ -21,11 +21,13 @@
 注意：在当前云端主机上实测 `raw.githubusercontent.com` 不可达，而 `github.com` 与 `api.github.com` 可达，因此使用 GitHub contents API：
 
 ```sh
-curl -fsSL "https://api.github.com/repos/138b/dsh-workbench/contents/scripts/snapshot?ref=main" \
+curl -fsSL "https://api.github.com/repos/138b/dsh-workbench/contents/scripts/snapshot?ref=main&cb=$(date +%s)" \
   | python3 -c 'import sys,json,base64; print(base64.b64decode(json.load(sys.stdin)["content"]).decode(), end="")' \
   > /tmp/workbench-snapshot.py
 python3 /tmp/workbench-snapshot.py --version
 ```
+
+`&cb=$(date +%s)` 只是避免 GitHub API 短时缓存拿到旧版本；如果版本号不是最新，重试即可。
 
 如果 `/tmp` 已清理，重新取一次即可。脚本只用 Python 3 标准库；云端 Python 3.6 可用。
 这条命令只读公开仓库并写 `/tmp` 临时文件，不修改云端工作台状态。
