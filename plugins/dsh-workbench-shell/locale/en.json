@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Workbench real integration · Self-media clip workbench",
+    "description": "Mac-local real integration for the DSH workbench: the Mac dispatcher uses an explicit owner standard session; long projects, short tasks, ordering and dispatcher binding persist through the Host storage-domain; Zone 4 is a simplified real-session view with an official full-view entry; the real long project \"剪辑\" has a dedicated Zone 3 UI; \"Control maintenance\" adds a three-terminal maintainer and read-only maintenance log Zone 3 UI. Windows/Cloud maintainers, balance/usage and the three example cards remain placeholders."
+  }
+}

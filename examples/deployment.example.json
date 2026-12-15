@@ -1,0 +1,182 @@
+{
+  "version": 1,
+  "project": {
+    "dir": "/path/to/workbench-backup",
+    "publicRepoDir": "dsh-workbench",
+    "privateRepoDir": "dsh-workbench-private",
+    "branch": "main",
+    "stateFile": "workbench-backup-state.json",
+    "restoreDoc": "dsh-workbench/RESTORE.md"
+  },
+  "repos": {
+    "public": {
+      "url": "git@github.com:your-account/dsh-workbench.git",
+      "webUrl": "https://github.com/your-account/dsh-workbench"
+    },
+    "private": {
+      "url": "git@github.com:your-account/dsh-workbench-private.git",
+      "webUrl": "https://github.com/your-account/dsh-workbench-private"
+    }
+  },
+  "git": {
+    "userName": "your-account",
+    "userEmail": "your-account@users.noreply.github.com",
+    "knownHostsFile": "config/github-host-keys.txt"
+  },
+  "sides": {
+    "mac": {
+      "dshVersion": "0.3.0-rc.2",
+      "versionCommand": [
+        "/usr/libexec/PlistBuddy",
+        "-c",
+        "Print CFBundleShortVersionString",
+        "/Applications/DeepSeek Harness.app/Contents/Info.plist"
+      ],
+      "sourceDir": "/path/to/your/local/dsh-workbench-shell",
+      "profileDir": "/Users/your-user/.dsh/profiles/desktop",
+      "stateFile": "/Users/your-user/.dsh/storages/workbench_shell.json",
+      "privatePluginDir": "mac/plugin",
+      "publicPluginDir": "plugins/dsh-workbench-shell",
+      "publicExclude": [
+        "*.md",
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.gif",
+        "*.webp",
+        "*.mp4",
+        "*.mov",
+        "*.mp3",
+        "*.wav",
+        "*.log",
+        "*.bak",
+        "*.bak-*",
+        ".DS_Store",
+        "node_modules/**"
+      ],
+      "privateExclude": [
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.gif",
+        "*.webp",
+        "*.mp4",
+        "*.mov",
+        "*.mp3",
+        "*.wav",
+        "*.log",
+        "*.bak",
+        "*.bak-*",
+        ".DS_Store",
+        "node_modules/**"
+      ],
+      "profileInclude": [
+        "package.json",
+        "cordis.patch.yml"
+      ],
+      "stateCopy": "mac/state/workbench_shell.json",
+      "derivedDir": "mac/derived",
+      "versionFile": "mac/version.json"
+    },
+    "cloud": {
+      "sshHost": "cloud",
+      "dshVersion": "0.2.2-rc.5",
+      "versionCommand": [
+        "node",
+        "-e",
+        "console.log(require('/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json').version)"
+      ],
+      "sourceDir": "/home/dsh/dsh-plugins/dsh-workbench-shell-cloud",
+      "profileDir": "/home/dsh/.dsh/profiles/web",
+      "stateFile": "/home/dsh/.dsh/storages/workbench_shell_cloud.json",
+      "privatePluginDir": "cloud/plugin",
+      "publicPluginDir": "plugins/dsh-workbench-shell-cloud",
+      "publicExclude": [
+        "*.md",
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.gif",
+        "*.webp",
+        "*.mp4",
+        "*.mov",
+        "*.mp3",
+        "*.wav",
+        "*.log",
+        "*.bak",
+        "*.bak-*",
+        ".DS_Store",
+        "node_modules/**"
+      ],
+      "privateExclude": [
+        "*.png",
+        "*.jpg",
+        "*.jpeg",
+        "*.gif",
+        "*.webp",
+        "*.mp4",
+        "*.mov",
+        "*.mp3",
+        "*.wav",
+        "*.log",
+        "*.bak",
+        "*.bak-*",
+        ".DS_Store",
+        "node_modules/**"
+      ],
+      "profileInclude": [
+        "package.json",
+        "cordis.patch.yml"
+      ],
+      "stateCopy": "cloud/state/workbench_shell_cloud.json",
+      "derivedDir": "cloud/derived",
+      "versionFile": "cloud/version.json"
+    }
+  },
+  "publicSanitize": {
+    "replacements": [
+      {
+        "find": "session-EXAMPLE-REAL-SESSION-ID",
+        "replace": "session-REPLACE-WITH-MAC-OWNER-SESSION-ID"
+      }
+    ],
+    "forbiddenTextPatterns": [
+      "/Users/your-user",
+      "session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    ]
+  },
+  "secretScan": {
+    "patterns": [
+      "-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+      "\\bsk-[A-Za-z0-9_-]{20,}\\b",
+      "\\bghp_[A-Za-z0-9]{20,}\\b",
+      "\\bgithub_pat_[A-Za-z0-9_]{20,}\\b",
+      "\\bAKIA[0-9A-Z]{16}\\b"
+    ],
+    "forbiddenFileNames": [
+      ".credentials.yaml",
+      "credentials.yaml",
+      "id_rsa",
+      "id_ed25519",
+      "id_ecdsa",
+      ".netrc"
+    ],
+    "mediaExtensions": [
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".gif",
+      ".webp",
+      ".mp4",
+      ".mov",
+      ".mkv",
+      ".mp3",
+      ".wav",
+      ".m4a",
+      ".flac",
+      ".ogg",
+      ".zst",
+      ".zstd"
+    ]
+  }
+}

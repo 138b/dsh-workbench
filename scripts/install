@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Copy public plugin directories into a target directory (no profile edits).
+
+This helper only prepares a directory. It deliberately does not modify a live
+DSH profile, does not restart DSH, and does not touch cloud state.
+"""
+
+from __future__ import print_function
+
+import argparse
+import os
+import shutil
+import sys
+
+PLUGINS = ("dsh-workbench-shell", "dsh-workbench-shell-cloud")
+
+
+def die(message):
+    print("install: " + message, file=sys.stderr)
+    sys.exit(2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", required=True, help="public repository root or its plugins directory")
+    parser.add_argument("--target", required=True, help="destination directory for plugin folders")
+    parser.add_argument("--plugin", choices=list(PLUGINS) + ["all"], default="all")
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+
+    source = os.path.abspath(os.path.expanduser(args.source))
+    plugins_root = source if os.path.isdir(os.path.join(source, "dsh-workbench-shell")) else os.path.join(source, "plugins")
+    if not os.path.isdir(plugins_root):
+        die("plugins directory not found under source: " + source)
+    target = os.path.abspath(os.path.expanduser(args.target))
+    os.makedirs(target, exist_ok=True)
+    names = list(PLUGINS) if args.plugin == "all" else [args.plugin]
+    for name in names:
+        src = os.path.join(plugins_root, name)
+        if not os.path.isdir(src):
+            die("plugin source missing: " + src)
+        dst = os.path.join(target, name)
+        if os.path.exists(dst):
+            if not args.force:
+                die("target plugin already exists (use --force to replace): " + dst)
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst)
+        print("installed: " + dst)
+    print("")
+    print("This script did not edit any DSH profile. Add link dependencies manually, for example:")
+    print("  @local/dsh-workbench-shell: link:" + os.path.join(target, "dsh-workbench-shell"))
+    print("  @local/dsh-workbench-shell-cloud: link:" + os.path.join(target, "dsh-workbench-shell-cloud"))
+    print("Then add the same bundle names to dsh.profile.bundles. For real bindings use the private repository.")
+    print("The public source contains placeholder session ids and paths; replace them before use.")
+
+
+if __name__ == "__main__":
+    main()

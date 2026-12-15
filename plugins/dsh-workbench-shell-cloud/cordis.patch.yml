@@ -1,0 +1,3 @@
+- insert:
+    - id: workbench-shell-cloud
+      name: '@local/dsh-workbench-shell-cloud'

@@ -1,0 +1,41 @@
+# Local/private state must never be committed to the public repository.
+BACKUP-STATE.md
+workbench-backup-state.json
+*.local.json
+.env
+.env.*
+
+# Credentials, keys, cookies, tokens and logs.
+.credentials.yaml
+credentials.yaml
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+id_ecdsa*
+.netrc
+*.log
+sessions/
+attachments/
+
+# Runtime/cache/media.
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+*.tmp
+*.zst
+*.zstd
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.mp4
+*.mov
+*.mkv
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.ogg

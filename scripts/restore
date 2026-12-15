@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Clone both workbench repositories at one snapshot tag and verify them.
+
+This script never touches the running DSH workbench. It only creates an
+isolated restore checkout (for example under /tmp). Credentials and session
+history are intentionally not restored.
+"""
+
+from __future__ import print_function
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+
+DEFAULT_PUBLIC_URL = "git@github.com:138b/dsh-workbench.git"
+DEFAULT_PRIVATE_URL = "git@github.com:138b/dsh-workbench-private.git"
+
+
+def run(args, env=None, cwd=None):
+    proc = subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = proc.communicate()
+    return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def die(message):
+    print("restore: " + message, file=sys.stderr)
+    sys.exit(2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--public-url", default=DEFAULT_PUBLIC_URL)
+    parser.add_argument("--private-url", default=DEFAULT_PRIVATE_URL)
+    parser.add_argument("--known-hosts", help="optional GitHub host-keys file for strict SSH verification")
+    parser.add_argument("--skip-verify", action="store_true")
+    args = parser.parse_args()
+
+    target = os.path.abspath(os.path.expanduser(args.target))
+    if os.path.exists(target) and os.listdir(target):
+        die("target exists and is not empty: " + target)
+    os.makedirs(target, exist_ok=True)
+
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if args.known_hosts:
+        known = os.path.abspath(os.path.expanduser(args.known_hosts))
+        if not os.path.isfile(known):
+            die("known-hosts file not found: " + known)
+        env["GIT_SSH_COMMAND"] = "ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shlex.quote(known)
+
+    public_dir = os.path.join(target, "public")
+    private_dir = os.path.join(target, "private")
+    for url, destination, label in (
+        (args.public_url, public_dir, "public"),
+        (args.private_url, private_dir, "private"),
+    ):
+        code, out, err = run(["git", "clone", "--branch", args.tag, url, destination], env=env)
+        if code != 0:
+            die("clone failed for %s: %s" % (label, (err or out).strip()))
+        code, out, err = run(["git", "describe", "--tags", "--exact-match", "HEAD"], cwd=destination, env=env)
+        if code != 0 or out.strip() != args.tag:
+            die("%s checkout is not exactly at tag %s" % (label, args.tag))
+        print("%s checkout ready: %s" % (label, destination))
+
+    if not args.skip_verify:
+        verifier = os.path.join(public_dir, "scripts", "snapshot")
+        config = os.path.join(private_dir, "config", "deployment.json")
+        code, out, err = run([
+            sys.executable, verifier, "verify",
+            "--config", config,
+            "--public", public_dir,
+            "--private", private_dir,
+        ])
+        if out:
+            print(out.rstrip())
+        if code != 0:
+            die("verification failed: " + (err or out).strip())
+
+    print("")
+    print("Restore checkout created at: " + target)
+    print("This is an isolated checkout; the live workbench was not modified.")
+    print("")
+    print("Next steps (manual, after confirming there are no active sessions):")
+    print("  1. Compare Mac profile config and real plugin source from private/{mac} before replacing anything.")
+    print("  2. Re-register DSH credentials manually; credentials are not in either repository.")
+    print("  3. Session history and media are not backed up and will not appear after restore.")
+    print("  4. Verify DSH versions: Mac 0.3.0-rc.2, cloud 0.2.2-rc.5 (see private/*/version.json).")
+    print("  5. Do not point the live workbench at this /tmp checkout.")
+
+
+if __name__ == "__main__":
+    main()

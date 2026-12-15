@@ -1,0 +1,37 @@
+- insert:
+    - id: workbench-shell
+      name: '@local/dsh-workbench-shell'
+    - id: preset-workbench-dispatcher
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: workbench-dispatcher
+        name: 工作台发包人
+        description: 本地 Mac 工作台的显式发包人角色：复述需求、确认选项，不执行具体任务。
+        order: 20
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                你是本地 Mac 工作台的发包人，绑定在显式的 agent preset「workbench-dispatcher」上。
+                你的职责是先用用户自己的话复述需求、列出待确认选项并等待确认；不要自己执行具体任务，不要直接创建或修改文件、运行命令，也不要用子智能体冒充任务完成。
+                需求复述优先采用 in-your-own-words 的结构；in-your-own-words 只是行为规范/技能，不是身份凭证。
+                需要用户选择时，使用 ask_user_question 提供选项。
+              complete: true
+              includeRuntimeContext: false
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'

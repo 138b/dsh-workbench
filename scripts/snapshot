@@ -1,0 +1,1098 @@
+#!/usr/bin/env python3
+"""Single entry point for DSH Workbench versioned snapshots.
+
+The entry is deliberately dependency-free (Python 3.6+ standard library only)
+so the same file can be used on the Mac, in a cloud maintenance conversation,
+and later from a restored checkout.
+
+Commands
+--------
+  snapshot run       Create and push a real snapshot of both repositories.
+  snapshot collect   Read-only collection of one side into a local bundle.
+  snapshot verify    Verify a checkout against its MANIFEST and safety rules.
+  snapshot status    Print repository and state summary (no secrets).
+
+`run` is the full workflow. It belongs on the Mac side because the Mac is the
+only side that can both read cloud data (read-only, via SSH) and push to GitHub.
+The cloud cannot connect back to the Mac and the current cloud host has no git
+binary; the cloud worker can therefore only use `collect --local` to stage its
+own data. A full snapshot is requested through the project's B panel button
+(which sends a message to the project main conversation) or by asking that
+conversation directly. There is no cross-side back door and no scheduled task.
+"""
+
+from __future__ import print_function
+
+import argparse
+import datetime
+import fnmatch
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+SCRIPT_VERSION = "1.0.0"
+MANIFEST_FORMAT = "dsh-workbench.snapshot.manifest.v1"
+MANIFEST_JSON = "MANIFEST.json"
+MANIFEST_SHA = "MANIFEST.sha256"
+EAST8 = datetime.timezone(datetime.timedelta(hours=8))
+
+PUBLIC_TOP_FILES = set([
+    "README.md",
+    "LICENSE",
+    "RESTORE.md",
+    ".gitignore",
+    MANIFEST_JSON,
+    MANIFEST_SHA,
+])
+PUBLIC_TOP_DIRS = ("docs/", "examples/", "plugins/", "scripts/")
+PUBLIC_SCRIPT_NAMES = set(["snapshot", "restore", "install"])
+PUBLIC_DOC_EXTENSIONS = set([".md"])
+PUBLIC_EXAMPLE_EXTENSIONS = set([".json", ".yml", ".yaml"])
+PUBLIC_PLUGIN_EXTENSIONS = set([
+    ".js", ".mjs", ".cjs", ".json", ".yml", ".yaml", ".svg", ".py",
+    ".txt", ".css", ".html", ".md",
+])
+PRIVATE_TOP_FILES = set(["README.md", "RESTORE.md", ".gitignore", MANIFEST_JSON, MANIFEST_SHA])
+PRIVATE_TOP_DIRS = ("config/", "mac/", "cloud/", "docs/")
+
+DEFAULT_CLOUD_PATHS = {
+    "sourceDir": "/home/dsh/dsh-plugins/dsh-workbench-shell-cloud",
+    "profileDir": "/home/dsh/.dsh/profiles/web",
+    "stateFile": "/home/dsh/.dsh/storages/workbench_shell_cloud.json",
+}
+
+
+def eprint(*args):
+    print(*args, file=sys.stderr)
+
+
+def die(message):
+    eprint("snapshot: " + message)
+    sys.exit(2)
+
+
+def now_east8():
+    return datetime.datetime.now(EAST8)
+
+
+def iso(dt):
+    return dt.replace(microsecond=0).isoformat()
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_text(path, text):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(text.encode("utf-8"))
+
+
+def write_json(path, value):
+    write_text(path, json.dumps(value, ensure_ascii=False, indent=2, sort_keys=False) + "\n")
+
+
+def read_json(path):
+    with open(path, "rb") as handle:
+        return json.loads(handle.read().decode("utf-8"))
+
+
+def run(args, cwd=None, env=None, input_bytes=None):
+    proc = subprocess.Popen(
+        args,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE if input_bytes is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out, err = proc.communicate(input_bytes)
+    return proc.returncode, out, err
+
+
+def run_text(args, cwd=None, env=None, input_text=None, check=False):
+    code, out, err = run(args, cwd=cwd, env=env,
+                         input_bytes=input_text.encode("utf-8") if input_text is not None else None)
+    return code, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+
+
+def script_public_root():
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def default_project_dir():
+    return os.path.dirname(script_public_root())
+
+
+def load_config(path):
+    if not os.path.isfile(path):
+        die("deployment config not found: " + path)
+    try:
+        config = read_json(path)
+    except Exception as exc:
+        die("invalid deployment config %s: %s" % (path, exc))
+    if config.get("version") != 1:
+        die("unsupported deployment config version: %r" % config.get("version"))
+    return config
+
+
+def resolve_project(config, explicit):
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    value = (config.get("project") or {}).get("dir")
+    if not value:
+        die("project.dir missing from deployment config")
+    return os.path.abspath(os.path.expanduser(value))
+
+
+def side_dirs(config, project_dir):
+    public_dir = os.path.join(project_dir, config["project"]["publicRepoDir"])
+    private_dir = os.path.join(project_dir, config["project"]["privateRepoDir"])
+    return public_dir, private_dir
+
+
+def git_env(config, private_dir):
+    known = None
+    git_cfg = config.get("git") or {}
+    if git_cfg.get("knownHostsFile"):
+        known = os.path.join(private_dir, git_cfg["knownHostsFile"])
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    if known and os.path.isfile(known):
+        env["GIT_SSH_COMMAND"] = "ssh -o StrictHostKeyChecking=yes -o UserKnownHostsFile=" + shlex.quote(known)
+    return env
+
+
+def git(repo, args, env, check=False):
+    code, out, err = run_text(["git"] + list(args), cwd=repo, env=env)
+    if check and code != 0:
+        die("git %s failed in %s: %s" % (" ".join(args), repo, (err or out).strip()))
+    return code, out, err
+
+
+def git_bytes(repo, args):
+    code, out, err = run(["git"] + list(args), cwd=repo)
+    if code != 0:
+        die("git %s failed in %s: %s" % (" ".join(args), repo, err.decode("utf-8", "replace").strip()))
+    return out
+
+
+def git_ls_files(repo):
+    data = git_bytes(repo, ["ls-files", "-z"])
+    result = []
+    for raw in data.split(b"\0"):
+        if not raw:
+            continue
+        result.append(os.fsdecode(raw))
+    return sorted(result)
+
+
+def snapshot_file_list(repo, exclude_manifests=True):
+    data = git_bytes(repo, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    result = []
+    for raw in data.split(b"\0"):
+        if not raw:
+            continue
+        rel = os.fsdecode(raw)
+        full = os.path.join(repo, rel)
+        if not os.path.isfile(full):
+            continue
+        if exclude_manifests and rel in (MANIFEST_JSON, MANIFEST_SHA):
+            continue
+        result.append(rel)
+    return sorted(set(result))
+
+
+def shell_join(args):
+    return " ".join(shlex.quote(str(item)) for item in args)
+
+
+def ssh_run(host, argv, input_bytes=None):
+    command = shell_join(argv)
+    return run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", host, command],
+               input_bytes=input_bytes)
+
+
+def ssh_text(host, argv, check=False):
+    code, out, err = ssh_run(host, argv)
+    text_out = out.decode("utf-8", "replace")
+    text_err = err.decode("utf-8", "replace")
+    if check and code != 0:
+        die("ssh %s %s failed: %s" % (host, " ".join(argv), (text_err or text_out).strip()))
+    return code, text_out, text_err
+
+
+def matches_any(rel, patterns):
+    base = os.path.basename(rel)
+    for pattern in patterns or []:
+        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(base, pattern):
+            return True
+        if pattern.endswith("/**"):
+            prefix = pattern[:-3]
+            padded = "/" + rel
+            if rel == prefix or rel.startswith(prefix + "/") or ("/" + prefix + "/") in padded:
+                return True
+    return False
+
+
+def walk_files(root, skip_dirs=(".git", "node_modules")):
+    result = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted([name for name in dirnames if name not in skip_dirs])
+        for filename in sorted(filenames):
+            full = os.path.join(dirpath, filename)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            result.append(rel)
+    return sorted(result)
+
+
+def read_side_files_local(source_dir, exclude):
+    entries = {}
+    for rel in walk_files(source_dir):
+        if matches_any(rel, exclude):
+            continue
+        full = os.path.join(source_dir, rel)
+        if not os.path.isfile(full) or os.path.islink(full):
+            continue
+        with open(full, "rb") as handle:
+            entries[rel] = handle.read()
+    return entries
+
+
+def read_side_files_cloud(host, source_dir, exclude):
+    code, out, err = ssh_text(host, [
+        "find", source_dir, "-type", "f",
+        "-not", "-path", source_dir + "/.git/*",
+        "-not", "-path", "*/node_modules/*",
+        "-printf", "%P\n",
+    ], check=True)
+    rels = [line for line in out.splitlines() if line]
+    rels = sorted(rel for rel in rels if not matches_any(rel, exclude))
+    if not rels:
+        return {}
+    code, data, err = ssh_run(host, ["tar", "-C", source_dir, "-czf", "-", "--"] + rels)
+    if code != 0:
+        die("cloud tar failed: " + err.decode("utf-8", "replace").strip())
+    return extract_tar_bytes(data)
+
+
+def extract_tar_bytes(data):
+    entries = {}
+    archive = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    try:
+        for member in archive.getmembers():
+            if not member.isfile():
+                continue
+            name = member.name
+            while name.startswith("./"):
+                name = name[2:]
+            if not name or name.startswith("/") or ".." in name.split("/"):
+                die("unsafe path in tar stream: %r" % name)
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            entries[name] = handle.read()
+    finally:
+        archive.close()
+    return entries
+
+
+def apply_replacements(entries, replacements):
+    result = {}
+    for rel in sorted(entries):
+        raw = entries[rel]
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            die("unexpected binary file in public source: " + rel)
+        for item in replacements or []:
+            text = text.replace(item["find"], item["replace"])
+        result[rel] = text.encode("utf-8")
+    return result
+
+
+def safe_replace_dir(path):
+    if os.path.isdir(path):
+        shutil.rmtree(path)
+    elif os.path.exists(path):
+        os.remove(path)
+    os.makedirs(path)
+
+
+def write_entries(dest, entries):
+    for rel in sorted(entries):
+        target = os.path.join(dest, *rel.split("/"))
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(target, "wb") as handle:
+            handle.write(entries[rel])
+
+
+def rebuild_public_plugin(dest, entries, static_readme_bytes):
+    safe_replace_dir(dest)
+    write_entries(dest, entries)
+    if static_readme_bytes is not None:
+        readme = os.path.join(dest, "README.md")
+        if os.path.exists(readme):
+            with open(readme, "rb") as handle:
+                existing = handle.read()
+            if existing != static_readme_bytes:
+                die("public README.md was unexpectedly generated from live source: " + readme)
+        with open(readme, "wb") as handle:
+            handle.write(static_readme_bytes)
+
+
+def read_file_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def copy_profile_local(profile_dir, include, dest):
+    entries = {}
+    for name in include:
+        full = os.path.join(profile_dir, name)
+        if not os.path.isfile(full):
+            die("profile file missing: " + full)
+        entries[name] = read_file_bytes(full)
+    safe_replace_dir(dest)
+    write_entries(dest, entries)
+
+
+def copy_profile_cloud(host, profile_dir, include, dest):
+    entries = {}
+    for name in include:
+        code, data, err = ssh_run(host, ["cat", os.path.join(profile_dir, name)])
+        if code != 0:
+            die("cloud profile file missing: %s/%s" % (profile_dir, name))
+        entries[name] = data
+    safe_replace_dir(dest)
+    write_entries(dest, entries)
+
+
+def copy_state_local(state_file, dest):
+    if not os.path.isfile(state_file):
+        die("state file missing: " + state_file)
+    data = read_file_bytes(state_file)
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(dest, "wb") as handle:
+        handle.write(data)
+    return read_json(state_file)
+
+
+def copy_state_cloud(host, state_file, dest):
+    code, data, err = ssh_run(host, ["cat", state_file])
+    if code != 0:
+        die("cloud state file missing: " + state_file)
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(dest, "wb") as handle:
+        handle.write(data)
+    try:
+        return json.loads(data.decode("utf-8"))
+    except Exception as exc:
+        die("cloud state file is not valid JSON: %s" % exc)
+
+
+def get_version_local(config):
+    command = config.get("versionCommand")
+    if command:
+        code, out, err = run_text(command)
+        if code == 0:
+            lines = [line.strip() for line in out.splitlines() if line.strip()]
+            if lines:
+                return lines[-1]
+    return config.get("dshVersion")
+
+
+def get_version_cloud(config, host):
+    command = config.get("versionCommand")
+    if command:
+        code, out, err = ssh_text(host, command)
+        if code == 0:
+            lines = [line.strip() for line in out.splitlines() if line.strip()]
+            if lines:
+                return lines[-1]
+    return config.get("dshVersion")
+
+
+def plugin_package_version(entries):
+    raw = entries.get("package.json")
+    if not raw:
+        return ""
+    try:
+        return str(json.loads(raw.decode("utf-8")).get("version") or "")
+    except Exception:
+        return ""
+
+
+def derive_workbench(state):
+    global_state = state.get("global") or {}
+    data = global_state.get("data") or {}
+    maintenance = ((state.get("tables") or {}).get("maintenance") or {}).get("state") or {}
+    return {
+        "longProjects": data.get("longProjects") or [],
+        "longOrder": data.get("longOrder") or [],
+        "shortTasks": data.get("shortTasks") or [],
+        "dispatchers": data.get("dispatchers") or {},
+        "activeDispatcherZone": data.get("activeDispatcherZone"),
+        "ownerSeedVersion": global_state.get("ownerSeedVersion"),
+        "clipProjectSeedVersion": global_state.get("clipProjectSeedVersion"),
+        "revision": global_state.get("revision"),
+        "updatedAt": global_state.get("updatedAt"),
+        "maintenance": {
+            "version": maintenance.get("version"),
+            "currentZone": maintenance.get("currentZone"),
+            "bindings": maintenance.get("bindings") or {},
+            "logs": maintenance.get("logs") or [],
+        },
+    }
+
+
+def write_side_version(dest, side, dsh_version, entries, source_dir, captured_at):
+    write_json(dest, {
+        "side": side,
+        "dshVersion": dsh_version,
+        "pluginVersion": plugin_package_version(entries),
+        "sourceDir": source_dir,
+        "capturedAt": captured_at,
+        "snapshotScriptVersion": SCRIPT_VERSION,
+    })
+
+
+def collect_side(config, side, project_dir, private_dir, public_dir, known_env, bundle_root, captured_at):
+    side_cfg = config["sides"][side]
+    private_plugin = os.path.join(private_dir, side_cfg["privatePluginDir"])
+    public_plugin = os.path.join(public_dir, side_cfg["publicPluginDir"])
+    static_readme_path = os.path.join(public_plugin, "README.md")
+    static_readme = read_file_bytes(static_readme_path) if os.path.isfile(static_readme_path) else None
+
+    if side == "mac":
+        private_entries = read_side_files_local(side_cfg["sourceDir"], side_cfg.get("privateExclude"))
+        public_entries = apply_replacements(
+            read_side_files_local(side_cfg["sourceDir"], side_cfg.get("publicExclude")),
+            (config.get("publicSanitize") or {}).get("replacements"))
+        copy_profile_local(side_cfg["profileDir"], side_cfg.get("profileInclude") or [],
+                           os.path.join(private_dir, side, "config", "profile"))
+        state = copy_state_local(side_cfg["stateFile"], os.path.join(private_dir, side_cfg["stateCopy"]))
+        dsh_version = get_version_local(side_cfg)
+    else:
+        host = side_cfg["sshHost"]
+        private_entries = read_side_files_cloud(host, side_cfg["sourceDir"], side_cfg.get("privateExclude"))
+        public_entries = apply_replacements(
+            read_side_files_cloud(host, side_cfg["sourceDir"], side_cfg.get("publicExclude")),
+            (config.get("publicSanitize") or {}).get("replacements"))
+        copy_profile_cloud(host, side_cfg["profileDir"], side_cfg.get("profileInclude") or [],
+                           os.path.join(private_dir, side, "config", "profile"))
+        state = copy_state_cloud(host, side_cfg["stateFile"], os.path.join(private_dir, side_cfg["stateCopy"]))
+        dsh_version = get_version_cloud(side_cfg, host)
+
+    safe_replace_dir(private_plugin)
+    write_entries(private_plugin, private_entries)
+    rebuild_public_plugin(public_plugin, public_entries, static_readme)
+
+    derived_dir = os.path.join(private_dir, side_cfg.get("derivedDir") or (side + "/derived"))
+    if os.path.isdir(derived_dir):
+        shutil.rmtree(derived_dir)
+    os.makedirs(derived_dir, exist_ok=True)
+    derived = derive_workbench(state)
+    write_json(os.path.join(derived_dir, "long-projects.json"),
+               {key: value for key, value in derived.items() if key != "maintenance"})
+    write_json(os.path.join(derived_dir, "maintenance-logs.json"), derived["maintenance"])
+    write_side_version(os.path.join(private_dir, side_cfg.get("versionFile") or (side + "/version.json")),
+                       side, dsh_version, private_entries, side_cfg["sourceDir"], captured_at)
+
+    if bundle_root:
+        bundle_side = os.path.join(bundle_root, side)
+        safe_replace_dir(bundle_side)
+        write_entries(os.path.join(bundle_side, "plugin"), build_bundle_entries(private_entries))
+        if os.path.isdir(os.path.join(private_dir, side, "config", "profile")):
+            copy_tree(os.path.join(private_dir, side, "config", "profile"),
+                      os.path.join(bundle_side, "config", "profile"))
+        copy_tree(os.path.dirname(os.path.join(private_dir, side_cfg["stateCopy"])),
+                  os.path.join(bundle_side, "state"))
+        copy_tree(derived_dir, os.path.join(bundle_side, "derived"))
+        with open(os.path.join(private_dir, side_cfg.get("versionFile") or (side + "/version.json")),
+                  "rb") as handle:
+            data = handle.read()
+        with open(os.path.join(bundle_side, "version.json"), "wb") as handle:
+            handle.write(data)
+
+    return {
+        "side": side,
+        "dshVersion": dsh_version,
+        "privateFiles": len(private_entries),
+        "publicFiles": len(public_entries),
+        "sourceDir": side_cfg["sourceDir"],
+    }
+
+
+def build_bundle_entries(entries):
+    return entries
+
+
+def copy_tree(src, dst):
+    safe_replace_dir(dst)
+    for rel in walk_files(src):
+        if matches_any(rel, ["*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.mp4", "*.mov",
+                             "*.mp3", "*.wav", "*.m4a", "*.flac", "*.ogg", "*.zst", "*.zstd"]):
+            continue
+        source = os.path.join(src, rel)
+        target = os.path.join(dst, *rel.split("/"))
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        shutil.copy2(source, target)
+
+
+def build_manifest(repo, side, tag, created_at, files):
+    items = []
+    for rel in files:
+        full = os.path.join(repo, rel)
+        items.append({
+            "path": rel,
+            "sha256": sha256_file(full),
+            "size": os.path.getsize(full),
+        })
+    return {
+        "format": MANIFEST_FORMAT,
+        "side": side,
+        "tag": tag,
+        "createdAt": created_at,
+        "snapshotScriptVersion": SCRIPT_VERSION,
+        "files": items,
+    }
+
+
+def write_manifests(repo, side, tag, created_at):
+    files = snapshot_file_list(repo)
+    manifest = build_manifest(repo, side, tag, created_at, files)
+    write_json(os.path.join(repo, MANIFEST_JSON), manifest)
+    lines = []
+    for item in manifest["files"]:
+        lines.append("%s  %s" % (item["sha256"], item["path"]))
+    write_text(os.path.join(repo, MANIFEST_SHA), "\n".join(lines) + "\n")
+    return manifest
+
+
+def validate_repo(repo, side, config, quiet=False):
+    if not os.path.isdir(repo):
+        die("repo not found: " + repo)
+    manifest_path = os.path.join(repo, MANIFEST_JSON)
+    if not os.path.isfile(manifest_path):
+        die("manifest missing: " + manifest_path)
+    manifest = read_json(manifest_path)
+    if manifest.get("format") != MANIFEST_FORMAT:
+        die("manifest format mismatch in %s: %r" % (repo, manifest.get("format")))
+    if manifest.get("side") != side:
+        die("manifest side mismatch in %s: %r" % (repo, manifest.get("side")))
+
+    listed = [item["path"] for item in manifest["files"]]
+    listed_set = set(listed)
+    if len(listed) != len(listed_set):
+        die("duplicate entries in manifest: " + repo)
+    for item in manifest["files"]:
+        full = os.path.join(repo, item["path"])
+        if not os.path.isfile(full):
+            die("manifest file missing: %s" % item["path"])
+        if os.path.getsize(full) != item["size"]:
+            die("size mismatch: %s" % item["path"])
+        if sha256_file(full) != item["sha256"]:
+            die("sha256 mismatch: %s" % item["path"])
+
+    actual_candidates = set(snapshot_file_list(repo)) | set([MANIFEST_JSON, MANIFEST_SHA])
+    tracked = set(git_ls_files(repo))
+    expected = listed_set | set([MANIFEST_JSON, MANIFEST_SHA])
+    if tracked != expected:
+        extra = sorted(tracked - expected)
+        missing = sorted(expected - tracked)
+        die("tracked-file set differs from manifest in %s; extra=%s missing=%s" % (repo, extra, missing))
+    if actual_candidates != expected:
+        extra = sorted(actual_candidates - expected)
+        missing = sorted(expected - actual_candidates)
+        die("working-tree file set differs from manifest in %s; extra=%s missing=%s" % (repo, extra, missing))
+
+    scan_cfg = config.get("secretScan") or {}
+    forbidden_names = set(scan_cfg.get("forbiddenFileNames") or [])
+    media_exts = set((scan_cfg.get("mediaExtensions") or []))
+    secret_patterns = [(pattern, re.compile(pattern)) for pattern in (scan_cfg.get("patterns") or [])]
+    public_patterns = []
+    if side == "public":
+        public_patterns = [(pattern, re.compile(pattern))
+                           for pattern in ((config.get("publicSanitize") or {}).get("forbiddenTextPatterns") or [])]
+
+    allowed_public = PUBLIC_TOP_FILES
+    for rel in sorted(expected):
+        base = os.path.basename(rel)
+        ext = os.path.splitext(base)[1].lower()
+        if base in forbidden_names:
+            die("forbidden file name: " + rel)
+        if ext in media_exts:
+            die("media file is not allowed in %s repo: %s" % (side, rel))
+        if side == "public":
+            if "/" not in rel:
+                if rel not in allowed_public:
+                    die("public whitelist rejected top-level file: " + rel)
+            elif rel.startswith("docs/"):
+                if ext not in PUBLIC_DOC_EXTENSIONS:
+                    die("public docs whitelist rejected: " + rel)
+            elif rel.startswith("examples/"):
+                if ext not in PUBLIC_EXAMPLE_EXTENSIONS:
+                    die("public examples whitelist rejected: " + rel)
+            elif rel.startswith("scripts/"):
+                if rel not in set(["scripts/" + name for name in PUBLIC_SCRIPT_NAMES]):
+                    die("public scripts whitelist rejected: " + rel)
+            elif rel.startswith("plugins/"):
+                if ext not in PUBLIC_PLUGIN_EXTENSIONS:
+                    die("public plugin whitelist rejected: " + rel)
+            else:
+                die("public whitelist rejected path: " + rel)
+        else:
+            if "/" not in rel:
+                if rel not in PRIVATE_TOP_FILES:
+                    die("private whitelist rejected top-level file: " + rel)
+            else:
+                if not rel.startswith(PRIVATE_TOP_DIRS):
+                    die("private whitelist rejected path: " + rel)
+
+        full = os.path.join(repo, rel)
+        if os.path.islink(full):
+            die("symlinks are not supported in snapshots: " + rel)
+        if ext in (".json", ".js", ".mjs", ".cjs", ".py", ".yml", ".yaml", ".md", ".txt", ".svg",
+                   ".css", ".html", "") or base == ".gitignore":
+            try:
+                with open(full, "rb") as handle:
+                    text = handle.read().decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            for pattern, regex in secret_patterns:
+                match = regex.search(text)
+                if match:
+                    die("secret scan matched %r in %s (pattern %r)" % (match.group(0), rel, pattern))
+            for pattern, regex in public_patterns:
+                match = regex.search(text)
+                if match:
+                    die("public sanitize scan matched %r in %s (pattern %r)" % (match.group(0), rel, pattern))
+
+    if not quiet:
+        print("verify OK: side=%s files=%d tag=%s" % (side, len(expected), manifest.get("tag")))
+    return manifest
+
+
+def check_repo_state(repo, config, env, expected_url):
+    if not os.path.isdir(os.path.join(repo, ".git")):
+        die("not a git repository: " + repo)
+    code, branch, err = git(repo, ["symbolic-ref", "--short", "HEAD"], env)
+    if code != 0:
+        die("cannot read branch in %s: %s" % (repo, err.strip()))
+    branch = branch.strip()
+    if branch != config["project"].get("branch", "main"):
+        die("%s is on branch %r, expected %r" % (repo, branch, config["project"].get("branch", "main")))
+    code, url, err = git(repo, ["remote", "get-url", "origin"], env)
+    if code != 0:
+        die("no origin remote in " + repo)
+    url = url.strip()
+    if not url.startswith("git@github.com:"):
+        die("%s origin is not an SSH GitHub remote: %s" % (repo, url))
+    if expected_url and url != expected_url:
+        eprint("warning: %s origin %s differs from config %s" % (repo, url, expected_url))
+    code, out, err = git(repo, ["ls-remote", "origin", "refs/heads/" + config["project"].get("branch", "main")], env)
+    if code != 0:
+        die("cannot reach remote for %s: %s" % (repo, err.strip()))
+    if out.strip():
+        git(repo, ["fetch", "origin", config["project"].get("branch", "main")], env, check=True)
+        remote_ref = "origin/" + config["project"].get("branch", "main")
+        code, has_head, err = git(repo, ["rev-parse", "--verify", "HEAD"], env)
+        if code != 0:
+            die("%s has no local commit but remote %s exists; pull/merge manually" % (repo, remote_ref))
+        code, out, err = git(repo, ["merge-base", "--is-ancestor", remote_ref, "HEAD"], env)
+        if code != 0:
+            die("%s local branch does not contain remote %s (pull/merge manually; snapshot will not force push)" %
+                (repo, remote_ref))
+
+
+def remote_tag_exists(repo, env, tag):
+    code, out, err = git(repo, ["ls-remote", "--tags", "origin", "refs/tags/" + tag], env)
+    if code != 0:
+        die("cannot list remote tags in %s: %s" % (repo, err.strip()))
+    return bool(out.strip())
+
+
+def local_tag_exists(repo, tag, env):
+    code, out, err = git(repo, ["rev-parse", "-q", "--verify", "refs/tags/" + tag], env)
+    return code == 0
+
+
+def choose_tag(config, public_dir, private_dir, env):
+    for _ in range(30):
+        current = now_east8()
+        tag = "snapshot-" + current.strftime("%Y%m%d-%H%M%S")
+        if (local_tag_exists(public_dir, tag, env) or local_tag_exists(private_dir, tag, env) or
+                remote_tag_exists(public_dir, env, tag) or remote_tag_exists(private_dir, env, tag)):
+            time.sleep(1)
+            continue
+        return tag, current
+    die("could not allocate a unique snapshot tag in 30 seconds")
+
+
+def stage_and_validate(repo, side, config, env):
+    git(repo, ["add", "-A"], env, check=True)
+    validate_repo(repo, side, config)
+
+
+def commit_tag_push(repo, side, tag, message, branch, env):
+    code, out, err = git(repo, ["diff", "--cached", "--quiet"], env)
+    if code == 0:
+        # A snapshot must always produce a new, traceable commit. The manifest
+        # timestamp normally changes it; allow an empty commit if it did not.
+        git(repo, ["commit", "--allow-empty", "-m", message], env, check=True)
+    elif code == 1:
+        git(repo, ["commit", "-m", message], env, check=True)
+    else:
+        die("git diff --cached failed in %s: %s" % (repo, err.strip()))
+    if not local_tag_exists(repo, tag, env):
+        git(repo, ["tag", "-a", tag, "-m", "Workbench snapshot " + tag + " (" + side + ")"], env, check=True)
+    git(repo, ["push", "origin", "HEAD:refs/heads/" + branch], env, check=True)
+    git(repo, ["push", "origin", "refs/tags/" + tag], env, check=True)
+    commit = git(repo, ["rev-parse", "HEAD"], env, check=True)[1].strip()
+    # Compare remote branch and peeled tag with the local commit.
+    code, out, err = git(repo, ["ls-remote", "origin"], env)
+    if code != 0:
+        die("remote verification failed for %s: %s" % (repo, err.strip()))
+    remote_main = None
+    remote_peeled = None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        ref = parts[1]
+        if ref == "refs/heads/" + branch:
+            remote_main = parts[0]
+        if ref == "refs/tags/" + tag + "^{}":
+            remote_peeled = parts[0]
+    if remote_main != commit:
+        die("remote branch mismatch in %s: local=%s remote=%s" % (repo, commit, remote_main))
+    if remote_peeled != commit:
+        die("remote tag mismatch in %s: local=%s remote_peeled=%s" % (repo, commit, remote_peeled))
+    return commit
+
+
+def read_state(state_path):
+    if os.path.isfile(state_path):
+        try:
+            value = read_json(state_path)
+            if isinstance(value, dict):
+                return value
+        except Exception as exc:
+            eprint("warning: existing state file is invalid, starting fresh: %s" % exc)
+    return {
+        "version": 1,
+        "updatedAt": "",
+        "state": "never",
+        "public": {"status": "pending"},
+        "private": {"status": "pending"},
+        "lastSnapshot": None,
+        "versions": [],
+        "restoreDoc": "",
+        "error": "",
+    }
+
+
+def write_state(config, project_dir, tag, public_commit, private_commit, when):
+    state_path = os.path.join(project_dir, config["project"]["stateFile"])
+    state = read_state(state_path)
+    state["version"] = 1
+    state["updatedAt"] = iso(when)
+    state["state"] = "ready"
+    state["public"] = {"status": "ready"}
+    state["private"] = {"status": "ready"}
+    state["lastSnapshot"] = {"tag": tag, "commit": public_commit, "time": iso(when)}
+    versions = list(state.get("versions") or [])
+    versions.append({
+        "tag": tag,
+        "commit": public_commit,
+        "time": iso(when),
+        "note": "public=%s private=%s" % (public_commit, private_commit),
+    })
+    state["versions"] = versions[-100:]
+    state["restoreDoc"] = config["project"].get("restoreDoc", "RESTORE.md")
+    state["error"] = ""
+    temp_path = state_path + ".tmp-" + str(os.getpid())
+    write_json(temp_path, state)
+    os.replace(temp_path, state_path)
+    return state_path
+
+
+def cmd_run(args):
+    project_dir = default_project_dir() if not args.project_dir else os.path.abspath(os.path.expanduser(args.project_dir))
+    config_path = args.config or os.path.join(project_dir, "dsh-workbench-private", "config", "deployment.json")
+    config = load_config(config_path)
+    if args.project_dir:
+        config["project"]["dir"] = project_dir
+    project_dir = resolve_project(config, args.project_dir)
+    public_dir, private_dir = side_dirs(config, project_dir)
+    env = git_env(config, private_dir)
+
+    for repo in (public_dir, private_dir):
+        if not os.path.isdir(os.path.join(repo, ".git")):
+            die("repository not initialized: " + repo)
+    check_repo_state(public_dir, config, env, ((config.get("repos") or {}).get("public") or {}).get("url"))
+    check_repo_state(private_dir, config, env, ((config.get("repos") or {}).get("private") or {}).get("url"))
+
+    tag, when = choose_tag(config, public_dir, private_dir, env)
+    created_at = iso(when)
+    print("snapshot tag: " + tag)
+
+    summaries = []
+    for side in ("mac", "cloud"):
+        print("collecting %s ..." % side)
+        summaries.append(collect_side(config, side, project_dir, private_dir, public_dir, env, None, created_at))
+
+    write_manifests(public_dir, "public", tag, created_at)
+    write_manifests(private_dir, "private", tag, created_at)
+
+    print("validating content before commit ...")
+    stage_and_validate(public_dir, "public", config, env)
+    stage_and_validate(private_dir, "private", config, env)
+
+    if args.dry_run:
+        print("dry-run complete: tag=%s content was generated and validated; nothing committed, tagged or pushed" % tag)
+        for item in summaries:
+            print("  %s: dsh=%s source=%d public=%d" % (
+                item["side"], item["dshVersion"], item["privateFiles"], item["publicFiles"]))
+        return
+
+    print("committing and pushing ...")
+    message = "snapshot: %s" % tag
+    branch = config["project"].get("branch", "main")
+    public_commit = commit_tag_push(public_dir, "public", tag, message, branch, env)
+    private_commit = commit_tag_push(private_dir, "private", tag, message, branch, env)
+    print("public commit: " + public_commit)
+    print("private commit: " + private_commit)
+
+    state_path = write_state(config, project_dir, tag, public_commit, private_commit, when)
+    print("state updated: " + state_path)
+    print("snapshot complete: " + tag)
+
+
+def cmd_collect(args):
+    project_dir = default_project_dir() if not args.project_dir else os.path.abspath(os.path.expanduser(args.project_dir))
+    config = None
+    if args.config:
+        config = load_config(args.config)
+    elif args.project_dir or not args.local:
+        candidate = os.path.join(project_dir, "dsh-workbench-private", "config", "deployment.json")
+        if os.path.isfile(candidate):
+            config = load_config(candidate)
+    if args.out:
+        out = os.path.abspath(os.path.expanduser(args.out))
+    else:
+        out = tempfile.mkdtemp(prefix="workbench-snapshot-")
+    os.makedirs(out, exist_ok=True)
+
+    zones = ["mac", "cloud"] if args.zone == "all" else [args.zone]
+    collected = []
+    for zone in zones:
+        side_cfg = (config.get("sides") or {}).get(zone) if config else None
+        source_dir = args.source_dir or (side_cfg or {}).get("sourceDir") or (DEFAULT_CLOUD_PATHS["sourceDir"] if zone == "cloud" else "")
+        profile_dir = args.profile_dir or (side_cfg or {}).get("profileDir") or (DEFAULT_CLOUD_PATHS["profileDir"] if zone == "cloud" else "")
+        state_file = args.state_file or (side_cfg or {}).get("stateFile") or (DEFAULT_CLOUD_PATHS["stateFile"] if zone == "cloud" else "")
+        if not source_dir or not profile_dir or not state_file:
+            die("collect needs a config or --source-dir/--profile-dir/--state-file for zone " + zone)
+        private_exclude = (side_cfg or {}).get("privateExclude") or [
+            "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.mp4", "*.mov", "*.mp3", "*.wav",
+            "*.m4a", "*.flac", "*.ogg", "*.zst", "*.zstd", "*.log", "*.bak", "*.bak-*",
+            ".DS_Store", "node_modules/**",
+        ]
+        use_ssh = zone == "cloud" and not args.local
+        if use_ssh:
+            host = (side_cfg or {}).get("sshHost") or "cloud"
+            plugin_entries = read_side_files_cloud(host, source_dir, private_exclude)
+            profile_entries = {}
+            for name in ((side_cfg or {}).get("profileInclude") or ["package.json", "cordis.patch.yml"]):
+                code, data, err = ssh_run(host, ["cat", os.path.join(profile_dir, name)])
+                if code != 0:
+                    die("could not read cloud profile file: " + name)
+                profile_entries[name] = data
+            code, state_bytes, err = ssh_run(host, ["cat", state_file])
+            if code != 0:
+                die("could not read cloud state file")
+            version = get_version_cloud((side_cfg or {}), host) if side_cfg else ""
+        else:
+            plugin_entries = read_side_files_local(source_dir, private_exclude)
+            profile_entries = {}
+            for name in ((side_cfg or {}).get("profileInclude") or ["package.json", "cordis.patch.yml"]):
+                full = os.path.join(profile_dir, name)
+                if not os.path.isfile(full):
+                    die("profile file missing: " + full)
+                profile_entries[name] = read_file_bytes(full)
+            if not os.path.isfile(state_file):
+                die("state file missing: " + state_file)
+            state_bytes = read_file_bytes(state_file)
+            version = get_version_local(side_cfg) if side_cfg else ""
+
+        bundle_side = os.path.join(out, zone)
+        safe_replace_dir(bundle_side)
+        write_entries(os.path.join(bundle_side, "plugin"), plugin_entries)
+        write_entries(os.path.join(bundle_side, "config", "profile"), profile_entries)
+        state_target = os.path.join(bundle_side, "state", "state.json")
+        write_text(state_target, state_bytes.decode("utf-8"))
+        try:
+            state = json.loads(state_bytes.decode("utf-8"))
+        except Exception:
+            state = {}
+        derived = derive_workbench(state)
+        write_json(os.path.join(bundle_side, "derived", "long-projects.json"), derived)
+        write_json(os.path.join(bundle_side, "derived", "maintenance-logs.json"), derived["maintenance"])
+        write_json(os.path.join(bundle_side, "version.json"), {
+            "side": zone,
+            "dshVersion": version,
+            "pluginVersion": plugin_package_version(plugin_entries),
+            "sourceDir": source_dir,
+            "capturedAt": iso(now_east8()),
+            "snapshotScriptVersion": SCRIPT_VERSION,
+            "mode": "read-only collect",
+        })
+        collected.append({"zone": zone, "files": len(plugin_entries), "version": version})
+
+    write_json(os.path.join(out, "collect.json"), {
+        "format": "dsh-workbench.snapshot.collect.v1",
+        "createdAt": iso(now_east8()),
+        "zones": collected,
+        "note": "Read-only collection bundle. It contains real bindings/paths for the private side; never publish it.",
+    })
+    print(out)
+    for item in collected:
+        print("  %s: files=%d dsh=%s" % (item["zone"], item["files"], item["version"]))
+    print("read-only collect complete; this bundle is private (contains real bindings/paths).")
+
+
+def cmd_verify(args):
+    project_dir = default_project_dir() if not args.project_dir else os.path.abspath(os.path.expanduser(args.project_dir))
+    config = None
+    config_path = args.config
+    if not config_path:
+        candidate = os.path.join(project_dir, "dsh-workbench-private", "config", "deployment.json")
+        if os.path.isfile(candidate):
+            config_path = candidate
+    if config_path:
+        config = load_config(config_path)
+    if config is None:
+        die("verify needs the private deployment config (--config) for sanitize/secret rules")
+
+    if args.public or args.private:
+        public_dir = os.path.abspath(os.path.expanduser(args.public)) if args.public else None
+        private_dir = os.path.abspath(os.path.expanduser(args.private)) if args.private else None
+    else:
+        public_dir, private_dir = side_dirs(config, resolve_project(config, args.project_dir))
+
+    if args.side in ("public", "all"):
+        if not public_dir:
+            die("--public DIR is required for public verification")
+        validate_repo(public_dir, "public", config)
+    if args.side in ("private", "all"):
+        if not private_dir:
+            die("--private DIR is required for private verification")
+        validate_repo(private_dir, "private", config)
+
+
+def cmd_status(args):
+    project_dir = default_project_dir() if not args.project_dir else os.path.abspath(os.path.expanduser(args.project_dir))
+    config_path = args.config or os.path.join(project_dir, "dsh-workbench-private", "config", "deployment.json")
+    config = load_config(config_path)
+    project_dir = resolve_project(config, args.project_dir)
+    public_dir, private_dir = side_dirs(config, project_dir)
+    env = git_env(config, private_dir)
+    state_path = os.path.join(project_dir, config["project"]["stateFile"])
+    state = read_state(state_path)
+    print("project: " + project_dir)
+    print("state: " + state_path)
+    print("state ready: %s" % state.get("state"))
+    last = state.get("lastSnapshot") or {}
+    print("last snapshot: %s %s %s" % (last.get("tag"), last.get("time"), last.get("commit")))
+    for side, repo in (("public", public_dir), ("private", private_dir)):
+        if not os.path.isdir(os.path.join(repo, ".git")):
+            print("%s: missing at %s" % (side, repo))
+            continue
+        code, head, err = git(repo, ["rev-parse", "HEAD"], env)
+        code, branch, err = git(repo, ["rev-parse", "--abbrev-ref", "HEAD"], env)
+        code, dirty, err = git(repo, ["status", "--porcelain"], env)
+        code, describe, err = git(repo, ["describe", "--tags", "--exact-match", "HEAD"], env)
+        tag = describe.strip() if code == 0 else "-"
+        commit = head.strip()[:12] if head else "-"
+        print("%s: %s %s tag=%s dirty=%d" % (
+            side, repo, commit, tag, len([line for line in dirty.splitlines() if line.strip()])))
+    print("versions: %d" % len(state.get("versions") or []))
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description="DSH Workbench snapshot entry")
+    parser.add_argument("--version", action="version", version=SCRIPT_VERSION)
+    sub = parser.add_subparsers(dest="command")
+
+    run_parser = sub.add_parser("run", help="create and push a real snapshot (Mac side)")
+    run_parser.add_argument("--config", help="path to private deployment.json")
+    run_parser.add_argument("--project-dir", help="project root containing both clones")
+    run_parser.add_argument("--dry-run", action="store_true", help="collect and build files without commit/tag/push")
+    run_parser.set_defaults(func=cmd_run)
+
+    collect_parser = sub.add_parser("collect", help="read-only collection into a local bundle")
+    collect_parser.add_argument("--zone", choices=["mac", "cloud", "all"], default="cloud")
+    collect_parser.add_argument("--out", help="output directory (default: new /tmp directory)")
+    collect_parser.add_argument("--config", help="deployment config (Mac-side collection)")
+    collect_parser.add_argument("--project-dir", help="project root")
+    collect_parser.add_argument("--local", action="store_true", help="read the zone from this host (use on the cloud host)")
+    collect_parser.add_argument("--source-dir")
+    collect_parser.add_argument("--profile-dir")
+    collect_parser.add_argument("--state-file")
+    collect_parser.set_defaults(func=cmd_collect)
+
+    verify_parser = sub.add_parser("verify", help="verify a checkout against MANIFEST and safety rules")
+    verify_parser.add_argument("--side", choices=["public", "private", "all"], default="all")
+    verify_parser.add_argument("--config", help="private deployment config")
+    verify_parser.add_argument("--project-dir", help="project root")
+    verify_parser.add_argument("--public", help="public checkout to verify")
+    verify_parser.add_argument("--private", help="private checkout to verify")
+    verify_parser.set_defaults(func=cmd_verify)
+
+    status_parser = sub.add_parser("status", help="print repository and state summary")
+    status_parser.add_argument("--config", help="private deployment config")
+    status_parser.add_argument("--project-dir", help="project root")
+    status_parser.set_defaults(func=cmd_status)
+    return parser
+
+
+def main(argv):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 1
+    args.func(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

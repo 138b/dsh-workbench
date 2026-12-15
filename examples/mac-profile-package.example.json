@@ -1,0 +1,17 @@
+{
+  "name": "dsh-profile-desktop",
+  "private": true,
+  "dependencies": {
+    "@local/dsh-workbench-shell": "link:/path/to/workbench-plugins/dsh-workbench-shell"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-web-app",
+        "@deepseek-ai/dsh-desktop-host",
+        "@local/dsh-workbench-shell"
+      ]
+    }
+  }
+}
