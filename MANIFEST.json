@@ -1,8 +1,8 @@
 {
   "format": "dsh-workbench.snapshot.manifest.v1",
   "side": "public",
-  "tag": "snapshot-20261216-010350",
-  "createdAt": "2026-12-16T01:03:50+08:00",
+  "tag": "snapshot-20261216-010609",
+  "createdAt": "2026-12-16T01:06:09+08:00",
   "snapshotScriptVersion": "1.0.1",
   "files": [
     {
@@ -27,8 +27,8 @@
     },
     {
       "path": "docs/CLOUD-WORKER-HANDOFF.md",
-      "sha256": "1e995b651289df699805ab1361a8b6629e5d290032b00e6140f212a7dfc8cb88",
-      "size": 3148
+      "sha256": "b05fa0f46590074a6c847e0b93ba3f43878a5c85cf51e2b0f263471a20688b95",
+      "size": 3530
     },
     {
       "path": "docs/INSTALL.md",
