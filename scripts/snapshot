@@ -39,7 +39,7 @@ import tarfile
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.0.1"
+SCRIPT_VERSION = "1.0.2"
 MANIFEST_FORMAT = "dsh-workbench.snapshot.manifest.v1"
 MANIFEST_JSON = "MANIFEST.json"
 MANIFEST_SHA = "MANIFEST.sha256"
@@ -117,14 +117,17 @@ def read_json(path):
 
 
 def run(args, cwd=None, env=None, input_bytes=None):
-    proc = subprocess.Popen(
-        args,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.PIPE if input_bytes is not None else None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE if input_bytes is not None else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        return 127, b"", str(exc).encode("utf-8")
     out, err = proc.communicate(input_bytes)
     return proc.returncode, out, err
 
