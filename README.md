@@ -102,7 +102,7 @@ python3 <project-root>/dsh-workbench/scripts/snapshot run
 |---|---|---|---|
 | `dsh-workbench-shell` | `0.1.0` | Mac `0.3.0-rc.2` | 真实发包人、项目、维护日志、版本库面板 |
 | `dsh-workbench-shell-cloud` | `0.2.0` | 云端 `0.2.2-rc.5` | Host no-op，Client 显式维护者绑定 |
-| `scripts/snapshot` | `1.0.0` | Python 3.6+ / git | 快照与校验 |
+| `scripts/snapshot` | `1.0.1` | Python 3.6+ / git | 快照与校验 |
 
 DSH 升级后，插件与 profile 需要重新核对兼容性。升级步骤、暂存与回滚边界请遵循私有仓库中的真实配置与维护记录。
 

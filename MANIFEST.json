@@ -1,9 +1,9 @@
 {
   "format": "dsh-workbench.snapshot.manifest.v1",
   "side": "public",
-  "tag": "snapshot-20261216-010207",
-  "createdAt": "2026-12-16T01:02:07+08:00",
-  "snapshotScriptVersion": "1.0.0",
+  "tag": "snapshot-20261216-010350",
+  "createdAt": "2026-12-16T01:03:50+08:00",
+  "snapshotScriptVersion": "1.0.1",
   "files": [
     {
       "path": ".gitignore",
@@ -17,7 +17,7 @@
     },
     {
       "path": "README.md",
-      "sha256": "34aacf14cf48da20d974c5b480e3eef8c748dc2a36947f401d8f19bc339b8c1a",
+      "sha256": "0439d707083477ede7a4d59fec3b49e3b293b56b5994b48c060aaf9fe6312054",
       "size": 6786
     },
     {
@@ -162,8 +162,8 @@
     },
     {
       "path": "scripts/snapshot",
-      "sha256": "d13f8bb83b277f3a91ae2b28789f92cc2a9affc81f4ceaa28e9a8dff24444bbe",
-      "size": 44752
+      "sha256": "27b35f6f9b4f810619ebcd5b28297fa2e51ea1cd9eec42e990d6803a8337b222",
+      "size": 45666
     }
   ]
 }

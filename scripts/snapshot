@@ -39,7 +39,7 @@ import tarfile
 import tempfile
 import time
 
-SCRIPT_VERSION = "1.0.0"
+SCRIPT_VERSION = "1.0.1"
 MANIFEST_FORMAT = "dsh-workbench.snapshot.manifest.v1"
 MANIFEST_JSON = "MANIFEST.json"
 MANIFEST_SHA = "MANIFEST.sha256"
@@ -446,6 +446,28 @@ def plugin_package_version(entries):
         return str(json.loads(raw.decode("utf-8")).get("version") or "")
     except Exception:
         return ""
+
+
+def detect_local_version(zone):
+    """Best-effort version detection for collect --local without a config."""
+    if zone == "cloud":
+        code, out, err = run_text([
+            "node", "-e",
+            "console.log(require('/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json').version)",
+        ])
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if code == 0 and lines:
+            return lines[-1]
+    if zone == "mac":
+        plist = "/Applications/DeepSeek Harness.app/Contents/Info.plist"
+        if os.path.isfile(plist):
+            code, out, err = run_text([
+                "/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", plist,
+            ])
+            lines = [line.strip() for line in out.splitlines() if line.strip()]
+            if code == 0 and lines:
+                return lines[-1]
+    return ""
 
 
 def derive_workbench(state):
@@ -951,7 +973,7 @@ def cmd_collect(args):
             if not os.path.isfile(state_file):
                 die("state file missing: " + state_file)
             state_bytes = read_file_bytes(state_file)
-            version = get_version_local(side_cfg) if side_cfg else ""
+            version = get_version_local(side_cfg) if side_cfg else detect_local_version(zone)
 
         bundle_side = os.path.join(out, zone)
         safe_replace_dir(bundle_side)
